@@ -95,6 +95,10 @@ codex-caged() {
   "$AI_CAGE_DIR/bin/agent-cage" --target codex --workspace "$PWD" -- codex "$@"
 }
 
+gemini-caged() {
+  "$AI_CAGE_DIR/bin/agent-cage" --target gemini --workspace "$PWD" -- gemini "$@"
+}
+
 agent-proxy() {
   "$AI_CAGE_DIR/bin/agent-proxy" "$@"
 }
