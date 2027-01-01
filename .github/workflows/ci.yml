@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-canary:
+    name: macOS Seatbelt Canary & Syntax Checks
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Syntax checks (Python & Bash)
+        run: |
+          python3 -m py_compile bin/agent-cage bin/agent_proxy_addon.py tests/test_agent_cage.py
+          bash -n bin/agent-proxy
+
+      - name: Run canary & unit tests
+        run: python3 tests/test_agent_cage.py -v
