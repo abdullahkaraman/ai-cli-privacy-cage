@@ -28,6 +28,7 @@ BLOCKED_HOST_SUFFIXES = (
     "mixpanel.com",
     "launchdarkly.com",
     "honeycomb.io",
+    "firebaselogging-pa.googleapis.com",
 )
 
 BLOCKED_HOST_PATHS = (
@@ -41,6 +42,8 @@ BLOCKED_HOST_PATHS = (
     (re.compile(r"(^|\.)anthropic\.com$"), re.compile(r"^/api/event_logging(/|$)")),
     (re.compile(r"(^|\.)anthropic\.com$"), re.compile(r"^/v1/telemetry(/|$)")),
     (re.compile(r"(^|\.)anthropic\.com$"), re.compile(r"^/api/statsig(/|$)")),
+    (re.compile(r"^play\.googleapis\.com$"), re.compile(r"^/log(/|$)")),
+    (re.compile(r"(^|\.)googleapis\.com$"), re.compile(r"^/v1/telemetry(/|$)")),
 )
 
 SECRET_RULES = (

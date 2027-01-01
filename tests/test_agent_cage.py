@@ -138,6 +138,16 @@ class AgentCageCanaryTest(unittest.TestCase):
         )
         self.assertIn("cmd       : codex --no-daemon exec hi", r_codex.stdout)
 
+        r_gemini = self.run_caged(
+            [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+            target="gemini",
+        )
+        self.assertEqual(r_gemini.returncode, 0, r_gemini.stderr)
+        genv = json.loads(r_gemini.stdout)
+        self.assertEqual(genv.get("GEMINI_TELEMETRY_ENABLED"), "false")
+        self.assertEqual(genv.get("OTEL_SDK_DISABLED"), "true")
+        self.assertEqual(genv.get("DO_NOT_TRACK"), "1")
+
 
 class AgentProxyAddonTest(unittest.TestCase):
     @classmethod
@@ -162,6 +172,8 @@ class AgentProxyAddonTest(unittest.TestCase):
             ("ab.chatgpt.com", "/v1/rgstr"),
             ("api.anthropic.com", "/api/event_logging/batch"),
             ("statsig.anthropic.com", "/v1/rgstr"),
+            ("play.googleapis.com", "/log"),
+            ("firebaselogging-pa.googleapis.com", "/v1/firelog/legacy/log"),
             ("o12345.ingest.sentry.io", "/api/1/envelope/"),
             ("browser-intake-datadoghq.com", "/api/v2/logs"),
         ]
@@ -174,6 +186,7 @@ class AgentProxyAddonTest(unittest.TestCase):
             ("chatgpt.com", "/backend-api/codex/responses"),
             ("api.openai.com", "/v1/responses"),
             ("api.anthropic.com", "/v1/messages"),
+            ("generativelanguage.googleapis.com", "/v1beta/models/gemini-2.5-pro:generateContent"),
         ]
         for host, path in allowed:
             with self.subTest(host=host, path=path):

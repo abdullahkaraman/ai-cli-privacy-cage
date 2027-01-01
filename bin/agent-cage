@@ -76,6 +76,12 @@ CODEX_HARDEN_ENV = {
     "DO_NOT_TRACK": "1",
 }
 
+GEMINI_HARDEN_ENV = {
+    "GEMINI_TELEMETRY_ENABLED": "false",
+    "OTEL_SDK_DISABLED": "true",
+    "DO_NOT_TRACK": "1",
+}
+
 
 def sb_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
@@ -93,6 +99,8 @@ def detect_target(cmd: list[str], explicit: str) -> str:
         return "codex"
     if "claude" in base:
         return "claude"
+    if "gemini" in base:
+        return "gemini"
     return "generic"
 
 
@@ -180,6 +188,14 @@ def build_seatbelt_profile(
         skills_dir = home / ".agents" / "skills"
         if skills_dir.exists():
             read_allows.append(real_str(skills_dir))
+    elif target == "gemini":
+        gemini_dir = Path(env.get("GEMINI_CLI_HOME") or (home / ".gemini"))
+        gemini_real = real_str(gemini_dir)
+        read_allows.append(gemini_real)
+        write_allows.append(gemini_real)
+        keychains = home / "Library" / "Keychains"
+        if keychains.exists():
+            read_allows.append(real_str(keychains))
         keychains = home / "Library" / "Keychains"
         if keychains.exists():
             read_allows.append(real_str(keychains))
@@ -195,6 +211,14 @@ def build_seatbelt_profile(
         skills_dir = home / ".agents" / "skills"
         if skills_dir.exists():
             read_allows.append(real_str(skills_dir))
+    elif target == "gemini":
+        gemini_dir = Path(env.get("GEMINI_CLI_HOME") or (home / ".gemini"))
+        gemini_real = real_str(gemini_dir)
+        read_allows.append(gemini_real)
+        write_allows.append(gemini_real)
+        keychains = home / "Library" / "Keychains"
+        if keychains.exists():
+            read_allows.append(real_str(keychains))
 
     tmpdir = env.get("TMPDIR")
     if tmpdir and Path(tmpdir).exists():
@@ -228,8 +252,13 @@ def build_seatbelt_profile(
     # Cross-agent profile isolation
     if target == "claude":
         lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".codex"))}"))')
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".gemini"))}"))')
     elif target == "codex":
         lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".claude"))}"))')
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".gemini"))}"))')
+    elif target == "gemini":
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".claude"))}"))')
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".codex"))}"))')
 
     for rx in SENSITIVE_FILE_REGEXES:
         lines.append(f'(deny file-read-data (regex #"{rx}"))')
@@ -258,7 +287,7 @@ def maybe_inject_codex_no_daemon(cmd: list[str]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--target", choices=("auto", "codex", "claude", "generic"), default="auto")
+    parser.add_argument("--target", choices=("auto", "codex", "claude", "gemini", "generic"), default="auto")
     parser.add_argument("--workspace", type=Path, default=None,
                         help="Allowed project workspace directory (default: current directory)")
     parser.add_argument("--empty-cwd", action="store_true",
@@ -297,6 +326,8 @@ def main() -> int:
     elif target == "codex":
         env.update(CODEX_HARDEN_ENV)
         cmd = maybe_inject_codex_no_daemon(cmd)
+    elif target == "gemini":
+        env.update(GEMINI_HARDEN_ENV)
     else:
         env.setdefault("DO_NOT_TRACK", "1")
 
