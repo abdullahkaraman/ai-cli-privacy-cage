@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Manage local TLS analytics blocker and secret-guard proxy (mitmdump).
+#
+# Usage:
+#   bin/agent-proxy start              Start local proxy on 127.0.0.1:8799
+#   bin/agent-proxy stop               Stop local proxy
+#   bin/agent-proxy status             Show running status, LaunchAgent, port, CA cert, counts
+#   bin/agent-proxy install-service    Install macOS LaunchAgent (auto-start on login/reboot)
+#   bin/agent-proxy uninstall-service  Remove macOS LaunchAgent
+#   bin/agent-proxy logs [--blocked|--alerts] [-n N]
+#   bin/agent-proxy env                Print shell export statements for manual use
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ADDON="$SCRIPT_DIR/agent_proxy_addon.py"
+HOST="${AGENT_CAGE_PROXY_HOST:-127.0.0.1}"
+PORT="${AGENT_CAGE_PROXY_PORT:-8799}"
+STATE_DIR="${AGENT_PROXY_STATE_DIR:-$HOME/.local/state/ai-cli-privacy-cage}"
+PID_FILE="$STATE_DIR/mitmdump.pid"
+LOG_FILE="$STATE_DIR/mitmdump.log"
+TRAFFIC_LOG="$STATE_DIR/traffic.jsonl"
+ALERTS_LOG="$STATE_DIR/alerts.jsonl"
+CA_CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+LABEL="com.ai-cli-privacy-cage.agent-proxy"
+PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
+SERVICE_TARGET="gui/$(id -u)/${LABEL}"
+
+port_listening() {
+  python3 - "$HOST" "$PORT" <<'PY'
+import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.2):
+        sys.exit(0)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+is_running() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if port_listening; then
+    return 0
+  fi
+  return 1
+}
+
+wait_for_port() {
+  python3 - "$HOST" "$PORT" <<'PY'
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+deadline = time.time() + 8.0
+while time.time() < deadline:
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.15)
+sys.exit(1)
+PY
+}
+
+cmd_start() {
+  command -v mitmdump >/dev/null 2>&1 || {
+    echo "agent-proxy: mitmdump not found. Install with: brew install mitmproxy" >&2
+    exit 1
+  }
+  mkdir -p "$STATE_DIR"
+  if is_running; then
+    echo "agent-proxy: already running (http://$HOST:$PORT)"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+  AGENT_PROXY_STATE_DIR="$STATE_DIR" \
+  AGENT_PROXY_BLOCK_SECRETS="${AGENT_PROXY_BLOCK_SECRETS:-1}" \
+    nohup mitmdump -q --listen-host "$HOST" --listen-port "$PORT" -s "$ADDON" \
+    >"$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+  if wait_for_port; then
+    echo "agent-proxy: started (pid=$(cat "$PID_FILE"), http://$HOST:$PORT)"
+    [ -f "$CA_CERT" ] && echo "CA cert    : $CA_CERT"
+  else
+    echo "agent-proxy: failed to start. Log: $LOG_FILE" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    rm -f "$PID_FILE"
+    exit 1
+  fi
+}
+
+cmd_stop() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    rm -f "$PID_FILE"
+    echo "agent-proxy: stopped (pid=$pid)"
+    return 0
+  fi
+  echo "agent-proxy: not running via pid file (use uninstall-service if managed by launchd)"
+}
+
+cmd_install_service() {
+  local mitm_bin
+  mitm_bin="$(command -v mitmdump || true)"
+  [ -n "$mitm_bin" ] || {
+    echo "agent-proxy: mitmdump not found. Install with: brew install mitmproxy" >&2
+    exit 1
+  }
+  if [ -f "$PID_FILE" ]; then
+    local old_pid
+    old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true
+      sleep 0.3
+    fi
+    rm -f "$PID_FILE"
+  fi
+  mkdir -p "$STATE_DIR" "$(dirname "$PLIST_PATH")"
+  local tmp_plist="${PLIST_PATH}.tmp.$$"
+  cat > "$tmp_plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${mitm_bin}</string>
+    <string>-q</string>
+    <string>--listen-host</string>
+    <string>${HOST}</string>
+    <string>--listen-port</string>
+    <string>${PORT}</string>
+    <string>-s</string>
+    <string>${ADDON}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>AGENT_PROXY_STATE_DIR</key>
+    <string>${STATE_DIR}</string>
+    <key>AGENT_PROXY_BLOCK_SECRETS</key>
+    <string>${AGENT_PROXY_BLOCK_SECRETS:-1}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${LOG_FILE}</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_FILE}</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$tmp_plist" >/dev/null
+  chmod 0600 "$tmp_plist"
+  launchctl bootout "$SERVICE_TARGET" >/dev/null 2>&1 || true
+  mv "$tmp_plist" "$PLIST_PATH"
+  launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+  launchctl enable "$SERVICE_TARGET"
+  launchctl kickstart -k "$SERVICE_TARGET"
+  if wait_for_port; then
+    echo "agent-proxy: LaunchAgent installed and running ($PLIST_PATH -> http://$HOST:$PORT)"
+  else
+    echo "agent-proxy: LaunchAgent loaded but port did not open. Log: $LOG_FILE" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    exit 1
+  fi
+}
+
+cmd_uninstall_service() {
+  launchctl bootout "$SERVICE_TARGET" >/dev/null 2>&1 || true
+  rm -f "$PLIST_PATH"
+  echo "agent-proxy: LaunchAgent removed ($PLIST_PATH)"
+}
+
+cmd_status() {
+  if [ -f "$PLIST_PATH" ]; then
+    echo "service  : installed ($LABEL)"
+  else
+    echo "service  : not installed"
+  fi
+  if port_listening; then
+    if [ -f "$PID_FILE" ]; then
+      echo "status   : running (pid=$(cat "$PID_FILE"))"
+    else
+      local lpid
+      lpid="$(launchctl print "$SERVICE_TARGET" 2>/dev/null | awk '/pid = / {print $3; exit}' || true)"
+      echo "status   : running (launchd${lpid:+, pid=$lpid})"
+    fi
+  else
+    echo "status   : stopped"
+  fi
+  echo "endpoint : http://$HOST:$PORT"
+  echo "ca_cert  : $CA_CERT ($([ -f "$CA_CERT" ] && echo ok || echo missing))"
+  if [ -f "$TRAFFIC_LOG" ]; then
+    local total blocked alerts
+    total="$(wc -l < "$TRAFFIC_LOG" | tr -d ' ')"
+    blocked="$(grep -c '"action": "BLOCK' "$TRAFFIC_LOG" || true)"
+    alerts="$( [ -f "$ALERTS_LOG" ] && wc -l < "$ALERTS_LOG" | tr -d ' ' || echo 0 )"
+    echo "traffic  : total=$total blocked=$blocked secret_alerts=$alerts"
+  else
+    echo "traffic  : no logs yet"
+  fi
+}
+
+cmd_logs() {
+  local mode="all" count=25
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --blocked) mode="blocked"; shift ;;
+      --alerts) mode="alerts"; shift ;;
+      -n) count="$2"; shift 2 ;;
+      *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+  case "$mode" in
+    alerts)
+      [ -f "$ALERTS_LOG" ] && tail -n "$count" "$ALERTS_LOG" || echo "no secret alerts yet"
+      ;;
+    blocked)
+      [ -f "$TRAFFIC_LOG" ] && grep '"action": "BLOCK' "$TRAFFIC_LOG" | tail -n "$count" || echo "no blocked requests yet"
+      ;;
+    *)
+      [ -f "$TRAFFIC_LOG" ] && tail -n "$count" "$TRAFFIC_LOG" || echo "no traffic logs yet"
+      ;;
+  esac
+}
+
+cmd_env() {
+  cat <<EOF
+export HTTPS_PROXY="http://$HOST:$PORT"
+export HTTP_PROXY="http://$HOST:$PORT"
+export NO_PROXY="localhost,127.0.0.1,::1"
+export NODE_EXTRA_CA_CERTS="$CA_CERT"
+export SSL_CERT_FILE="$CA_CERT"
+export REQUESTS_CA_BUNDLE="$CA_CERT"
+export CURL_CA_BUNDLE="$CA_CERT"
+EOF
+}
+
+case "${1:-status}" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  install-service) cmd_install_service ;;
+  uninstall-service) cmd_uninstall_service ;;
+  logs) shift; cmd_logs "$@" ;;
+  env) cmd_env ;;
+  -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: bin/agent-proxy start|stop|status|install-service|uninstall-service|logs|env" >&2; exit 2 ;;
+esac

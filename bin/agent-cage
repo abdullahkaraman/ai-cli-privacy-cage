@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Kernel-enforced sandbox and telemetry hardening wrapper for AI agent CLIs (macOS).
+
+Wraps `codex`, `claude`, or generic commands inside macOS `sandbox-exec` (Seatbelt)
+so the CLI process itself cannot read unrelated user directories or secret files
+(`.env*`, private keys, credentials, other repos), even if the client binary
+attempts background diffing or telemetry exfiltration.
+
+Usage:
+  bin/agent-cage [options] -- <command> [args...]
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+PROXY_HOST = os.environ.get("AGENT_CAGE_PROXY_HOST", "127.0.0.1")
+PROXY_PORT = int(os.environ.get("AGENT_CAGE_PROXY_PORT", "8799"))
+MITM_CA = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
+
+# Regex patterns denied for BOTH file-read-data and file-write* EVERYWHERE,
+# including inside the allowed workspace. Seatbelt regexes match the full path.
+SENSITIVE_FILE_REGEXES = (
+    r".*/\.env$",
+    r".*/\.env\.[^/]+$",
+    r".*/id_rsa(\.pub)?$",
+    r".*/id_ed25519(\.pub)?$",
+    r".*/id_ecdsa(\.pub)?$",
+    r".*/id_dsa(\.pub)?$",
+    r".*\.pem$",
+    r".*\.key$",
+    r".*\.p12$",
+    r".*\.pfx$",
+    r".*\.keystore$",
+    r".*\.jks$",
+    r".*\.kdbx$",
+    r".*/\.npmrc$",
+    r".*/\.pypirc$",
+    r".*/\.netrc$",
+    r".*/\.git-credentials$",
+    r".*/secrets?\.(json|ya?ml|toml|env|txt)$",
+    r".*/credentials?\.(json|ya?ml|toml)$",
+    r".*/service[-_]?account[^/]*\.json$",
+)
+
+# Subpaths under $HOME that are ALWAYS denied (even if workspace is broad).
+ALWAYS_DENY_HOME_SUBPATHS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker/config.json",
+    "Library/Cookies",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Arc",
+)
+
+CLAUDE_HARDEN_ENV = {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+    "DO_NOT_TRACK": "1",
+}
+
+CODEX_HARDEN_ENV = {
+    "CODEX_DISABLE_TELEMETRY": "1",
+    "DO_NOT_TRACK": "1",
+}
+
+
+def sb_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def real_str(path: Path) -> str:
+    return os.path.realpath(str(path))
+
+
+def detect_target(cmd: list[str], explicit: str) -> str:
+    if explicit != "auto":
+        return explicit
+    base = Path(cmd[0]).name.lower()
+    if "codex" in base:
+        return "codex"
+    if "claude" in base:
+        return "claude"
+    return "generic"
+
+
+def proxy_listening(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_proxy(mode: str) -> tuple[bool, str]:
+    url = f"http://{PROXY_HOST}:{PROXY_PORT}"
+    listening = proxy_listening(PROXY_HOST, PROXY_PORT)
+    ca_ok = MITM_CA.is_file()
+    if mode == "off":
+        return False, ""
+    if mode == "on":
+        if not listening:
+            sys.exit(f"agent-cage: --proxy=on requested, but agent-proxy is not listening on {PROXY_HOST}:{PROXY_PORT}. "
+                     f"Start it with: bin/agent-proxy start")
+        if not ca_ok:
+            sys.exit(f"agent-cage: mitmproxy CA cert missing at {MITM_CA}")
+        return True, url
+    if listening and ca_ok:
+        return True, url
+    return False, ""
+
+
+def build_seatbelt_profile(
+    *,
+    home: Path,
+    workspace: Path,
+    read_only: bool,
+    target: str,
+    env: dict[str, str],
+    extra_reads: list[Path],
+    extra_writes: list[Path],
+    proxy_active: bool,
+    cmd_bin: str,
+) -> str:
+    home_real = real_str(home)
+    ws_real = real_str(workspace)
+
+    lines = [
+        "(version 1)",
+        ";; ai-cli-privacy-cage macOS Seatbelt profile",
+        "(allow default)",
+        "",
+        ";; 1. Default-deny reading and writing user HOME data",
+        f'(deny file-read-data (subpath "{sb_escape(home_real)}"))',
+        f'(deny file-write* (subpath "{sb_escape(home_real)}"))',
+        "",
+        ";; 2. Allow the scoped workspace",
+        f'(allow file-read-data (subpath "{sb_escape(ws_real)}"))',
+    ]
+    if not read_only:
+        lines.append(f'(allow file-write* (subpath "{sb_escape(ws_real)}"))')
+
+    read_allows: list[str] = []
+    write_allows: list[str] = []
+
+    resolved_bin = shutil.which(cmd_bin, path=env.get("PATH")) or cmd_bin
+    if resolved_bin:
+        bin_path = Path(resolved_bin)
+        if bin_path.exists():
+            bin_real = Path(real_str(bin_path))
+            for local_sub in (home / ".local" / "bin", home / ".local" / "share", home / ".local" / "lib"):
+                if local_sub.exists():
+                    lr = real_str(local_sub)
+                    if str(bin_real).startswith(lr) or str(bin_path).startswith(lr):
+                        read_allows.append(lr)
+            read_allows.append(real_str(bin_path.parent))
+            read_allows.append(real_str(bin_real.parent))
+
+    if target == "claude":
+        cfg_dir = Path(env.get("CLAUDE_CONFIG_DIR") or (home / ".claude"))
+        cfg_real = real_str(cfg_dir)
+        read_allows.append(cfg_real)
+        write_allows.append(cfg_real)
+        claude_json = home / ".claude.json"
+        if claude_json.exists() and cfg_dir == home / ".claude":
+            lines.append(f'(allow file-read-data (literal "{sb_escape(real_str(claude_json))}"))')
+            lines.append(f'(allow file-write* (literal "{sb_escape(real_str(claude_json))}"))')
+        skills_dir = home / ".agents" / "skills"
+        if skills_dir.exists():
+            read_allows.append(real_str(skills_dir))
+        keychains = home / "Library" / "Keychains"
+        if keychains.exists():
+            read_allows.append(real_str(keychains))
+    elif target == "codex":
+        codex_home = Path(env.get("CODEX_HOME") or (home / ".codex"))
+        codex_real = real_str(codex_home)
+        read_allows.append(codex_real)
+        write_allows.append(codex_real)
+        auth_file = codex_home / "auth.json"
+        if auth_file.is_symlink():
+            target_auth = real_str(auth_file)
+            lines.append(f'(allow file-read-data (literal "{sb_escape(target_auth)}"))')
+        skills_dir = home / ".agents" / "skills"
+        if skills_dir.exists():
+            read_allows.append(real_str(skills_dir))
+
+    tmpdir = env.get("TMPDIR")
+    if tmpdir and Path(tmpdir).exists():
+        tmp_real = real_str(Path(tmpdir))
+        if tmp_real.startswith(home_real + "/"):
+            read_allows.append(tmp_real)
+            write_allows.append(tmp_real)
+
+    for p in extra_reads:
+        read_allows.append(real_str(p))
+    for p in extra_writes:
+        r = real_str(p)
+        read_allows.append(r)
+        write_allows.append(r)
+
+    if read_allows or write_allows:
+        lines.append("")
+        lines.append(";; 3. Minimal runtime, config, and explicit allowlists")
+        for p in dict.fromkeys(read_allows):
+            lines.append(f'(allow file-read-data (subpath "{sb_escape(p)}"))')
+        for p in dict.fromkeys(write_allows):
+            lines.append(f'(allow file-write* (subpath "{sb_escape(p)}"))')
+
+    lines.append("")
+    lines.append(";; 4. Hard-deny sensitive directories and secret files EVERYWHERE (highest precedence)")
+    for rel in ALWAYS_DENY_HOME_SUBPATHS:
+        sub = real_str(home / rel)
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(sub)}"))')
+        lines.append(f'(deny file-write* (subpath "{sb_escape(sub)}"))')
+
+    # Cross-agent profile isolation
+    if target == "claude":
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".codex"))}"))')
+    elif target == "codex":
+        lines.append(f'(deny file-read-data (subpath "{sb_escape(real_str(home / ".claude"))}"))')
+
+    for rx in SENSITIVE_FILE_REGEXES:
+        lines.append(f'(deny file-read-data (regex #"{rx}"))')
+        lines.append(f'(deny file-write* (regex #"{rx}"))')
+
+    if proxy_active and MITM_CA.is_file():
+        ca_real = real_str(MITM_CA)
+        lines.append("")
+        lines.append(";; 5. Allow reading ONLY the local mitmproxy CA certificate")
+        lines.append(f'(allow file-read-data (literal "{sb_escape(ca_real)}"))')
+
+    return "\n".join(lines) + "\n"
+
+
+def maybe_inject_codex_no_daemon(cmd: list[str]) -> list[str]:
+    """Prevent codex CLI from delegating to an unsandboxed shared background daemon."""
+    if "codex" not in Path(cmd[0]).name.lower():
+        return cmd
+    if len(cmd) >= 2 and cmd[1] in ("login", "logout", "doctor", "completion", "help", "-h", "--help", "-V", "--version"):
+        return cmd
+    for arg in cmd[1:]:
+        if arg in ("--no-daemon", "--remote") or arg.startswith("--remote="):
+            return cmd
+    return [cmd[0], "--no-daemon", *cmd[1:]]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--target", choices=("auto", "codex", "claude", "generic"), default="auto")
+    parser.add_argument("--workspace", type=Path, default=None,
+                        help="Allowed project workspace directory (default: current directory)")
+    parser.add_argument("--empty-cwd", action="store_true",
+                        help="Run inside a fresh empty temporary workspace")
+    parser.add_argument("--read-only", action="store_true",
+                        help="Deny writes to the workspace")
+    parser.add_argument("--allow-read", action="append", type=Path, default=[],
+                        help="Additional read-only directory (repeatable)")
+    parser.add_argument("--allow-write", action="append", type=Path, default=[],
+                        help="Additional read+write directory (repeatable)")
+    parser.add_argument("--isolate-codex-home", action="store_true",
+                        help="Use a fresh ephemeral CODEX_HOME with only auth.json symlinked")
+    parser.add_argument("--proxy", choices=("auto", "on", "off"), default=os.environ.get("AGENT_CAGE_PROXY", "auto"),
+                        help="Route HTTPS through local agent-proxy (default: auto)")
+    parser.add_argument("--print-profile", action="store_true",
+                        help="Print the generated macOS Seatbelt profile and exit")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Print resolved cage configuration and command without executing")
+    parser.add_argument("--no-sandbox", action="store_true",
+                        help="Bypass Seatbelt sandbox (not recommended; prints warning)")
+    parser.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    args = parser.parse_args()
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        parser.error("missing command after --")
+
+    target = detect_target(cmd, args.target)
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    env = dict(os.environ)
+
+    if target == "claude":
+        env.update(CLAUDE_HARDEN_ENV)
+    elif target == "codex":
+        env.update(CODEX_HARDEN_ENV)
+        cmd = maybe_inject_codex_no_daemon(cmd)
+    else:
+        env.setdefault("DO_NOT_TRACK", "1")
+
+    proxy_active, proxy_url = resolve_proxy(args.proxy)
+    if proxy_active:
+        ca_str = real_str(MITM_CA)
+        env["HTTPS_PROXY"] = proxy_url
+        env["HTTP_PROXY"] = proxy_url
+        env["https_proxy"] = proxy_url
+        env["http_proxy"] = proxy_url
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
+        env["NODE_EXTRA_CA_CERTS"] = ca_str
+        env["SSL_CERT_FILE"] = ca_str
+        env["REQUESTS_CA_BUNDLE"] = ca_str
+        env["CURL_CA_BUNDLE"] = ca_str
+
+    temp_dirs: list[tempfile.TemporaryDirectory] = []
+    try:
+        if args.empty_cwd:
+            td = tempfile.TemporaryDirectory(prefix="agent-cage-ws-")
+            temp_dirs.append(td)
+            workspace = Path(td.name)
+        else:
+            workspace = (args.workspace or Path.cwd()).resolve()
+            if not workspace.exists():
+                sys.exit(f"agent-cage: workspace not found: {workspace}")
+
+        if args.isolate_codex_home and target == "codex":
+            td_codex = tempfile.TemporaryDirectory(prefix="agent-cage-codex-")
+            temp_dirs.append(td_codex)
+            iso_home = Path(td_codex.name)
+            src_auth = Path(env.get("CODEX_HOME") or (home / ".codex")) / "auth.json"
+            if not src_auth.exists():
+                src_auth = home / ".codex" / "auth.json"
+            if src_auth.exists():
+                (iso_home / "auth.json").symlink_to(src_auth)
+            env["CODEX_HOME"] = str(iso_home)
+
+        profile = build_seatbelt_profile(
+            home=home,
+            workspace=workspace,
+            read_only=args.read_only,
+            target=target,
+            env=env,
+            extra_reads=args.allow_read,
+            extra_writes=args.allow_write,
+            proxy_active=proxy_active,
+            cmd_bin=cmd[0],
+        )
+
+        if args.print_profile:
+            sys.stdout.write(profile)
+            return 0
+
+        if args.dry_run:
+            print(f"target    : {target}")
+            print(f"workspace : {real_str(workspace)}")
+            print(f"mode      : {'read-only' if args.read_only else 'read-write'}")
+            print(f"sandbox   : {'disabled' if args.no_sandbox else 'seatbelt (/usr/bin/sandbox-exec)'}")
+            print(f"proxy     : {proxy_url if proxy_active else 'off'}")
+            print(f"cmd       : {' '.join(cmd)}")
+            return 0
+
+        sandbox_bin = "/usr/bin/sandbox-exec"
+        if args.no_sandbox:
+            print("agent-cage: WARNING: --no-sandbox enabled; kernel filesystem isolation is OFF", file=sys.stderr)
+            run_cmd = cmd
+        else:
+            if not os.path.exists(sandbox_bin):
+                sys.exit("agent-cage: /usr/bin/sandbox-exec not found (macOS required)")
+            run_cmd = [sandbox_bin, "-p", profile, *cmd]
+
+        if not temp_dirs:
+            os.chdir(str(workspace))
+            os.execvpe(run_cmd[0], run_cmd, env)
+
+        proc = subprocess.run(run_cmd, cwd=str(workspace), env=env)
+        return proc.returncode
+    finally:
+        for td in temp_dirs:
+            td.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
